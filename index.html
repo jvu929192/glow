@@ -1,0 +1,98 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Make it glow</title>
+<style>
+body{margin:0;color:#f4f2ff;font:16px/1.5 system-ui,sans-serif;background:radial-gradient(60rem 26rem at 50% -8rem,#ffb52e66,#ff2e8826 45%,#0000 70%) #000;min-height:100vh}
+main{max-width:32rem;margin:auto;padding:3rem 1.25rem}
+h1{font-size:4rem;line-height:1;text-align:center;text-shadow:0 0 8px #fff,0 0 28px #ffd54a,0 0 70px #ff7a18}
+label{display:block;margin:1.2rem 0 .4rem;font-weight:700}
+input,button{font:inherit;width:100%;box-sizing:border-box}
+#f{padding:2rem 1rem;border:2px dashed #ffd54a;border-radius:20px}
+button{margin-top:1.4rem;padding:1rem;border:0;border-radius:99px;font-weight:800;color:#160a02;background:linear-gradient(90deg,#fff3b0,#ffb52e,#ff5c9a)}
+button:disabled{opacity:.4}
+video{width:100%;border-radius:12px;margin-top:.5rem}a{color:#ffe9a3}
+</style>
+<main>
+<h1>Make it glow</h1>
+<p>Add a normal video and get a brighter HDR copy. Your video stays on your computer.</p>
+<label for="f">Video</label><input type="file" id="f" accept="video/*">
+<label for="mid">Extra brightness (lower keeps more detail)</label><input type="range" id="mid" min="45" max="100" value="70">
+<button id="go">Convert video</button>
+<p id="s" role="status"></p>
+<div id="out" hidden><a id="dl" download="hdr.mp4">Save HDR video</a>
+<label>Before</label><video id="before" controls></video><label>After</label><video id="after" controls></video></div>
+</main>
+<script>
+const $=id=>document.getElementById(id), say=t=>$('s').textContent=t;
+const BASE=window.CORE_BASE||'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.10/dist/umd/';
+if(!crossOriginIsolated&&navigator.serviceWorker){
+  navigator.serviceWorker.register('sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{
+    if(!sessionStorage.reloaded){sessionStorage.reloaded=1;location.reload()}
+  });
+}
+
+// brightness table: normal BT.709 colour in, HDR10 (PQ, BT.2020) out. White becomes 1000 nits.
+function makeLut(mid){
+  const n=33, lines=['LUT_3D_SIZE '+n];
+  const lin=v=>mid*v**2.2+(1-mid)*v**5;
+  const pq=v=>{const p=(v*.1)**.1593017578;return((.8359375+18.8515625*p)/(1+18.6875*p))**78.84375};
+  for(let b=0;b<n;b++)for(let g=0;g<n;g++)for(let r=0;r<n;r++){
+    const R=lin(r/(n-1)),G=lin(g/(n-1)),B=lin(b/(n-1));
+    lines.push([.6274*R+.3293*G+.0433*B,.0691*R+.9195*G+.0114*B,.0164*R+.088*G+.8956*B].map(v=>pq(v).toFixed(6)).join(' '));
+  }
+  return lines.join('\n');
+}
+
+// runs inside a background worker so the page stays responsive
+function workerMain(){
+  onmessage=async({data:d})=>{
+    try{
+      importScripts(d.coreURL);
+      const core=await createFFmpegCore({mainScriptUrlOrBlob:d.coreURL+'#'+btoa(JSON.stringify({wasmURL:d.wasmURL,workerURL:d.threadURL}))});
+      const log=[];
+      core.setLogger(l=>{log.push(l.message);if(l.message.includes('time='))postMessage({log:l.message})});
+      core.FS.writeFile('in',new Uint8Array(d.video));
+      core.FS.writeFile('hdr.cube',d.lut);
+      core.exec('-i','in','-map','0:v:0','-map','0:a:0?','-vf',
+        'scale=trunc(iw/2)*2:trunc(ih/2)*2:in_color_matrix=bt709,format=gbrp16le,lut3d=hdr.cube:interp=tetrahedral,zscale=matrixin=gbr:matrix=2020_ncl:rangein=full:range=limited:primariesin=2020:primaries=2020:transferin=smpte2084:transfer=smpte2084,format=yuv420p10le',
+        '-c:v','libx265','-preset','ultrafast','-crf','14','-threads','4',
+        '-x265-params','pools=4:frame-threads=2:hdr10-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc',
+        '-tag:v','hvc1','-color_primaries','bt2020','-color_trc','smpte2084','-colorspace','bt2020nc',
+        '-c:a','aac','-b:a','192k','-movflags','+faststart','out.mp4');
+      if(core.ret!==0)throw new Error(log.slice(-4).join(' '));
+      const out=core.FS.readFile('out.mp4');
+      postMessage({out},[out.buffer]);
+    }catch(e){postMessage({error:String(e.message||e)})}
+  };
+}
+
+const blobURL=async(name,type)=>{
+  const r=await fetch(new URL(name,new URL(BASE,location.href)));
+  if(!r.ok)throw new Error('The converter couldn’t be downloaded. Check your internet.');
+  return URL.createObjectURL(new Blob([await r.arrayBuffer()],{type}));
+};
+
+$('go').onclick=async()=>{
+  const file=$('f').files[0];
+  if(!file)return say('Choose a video first.');
+  if(!crossOriginIsolated)return say('Reload the page once, then try again. Opening the file directly from your folder won’t work.');
+  $('go').disabled=true;$('out').hidden=true;say('Loading the converter (about 30 MB the first time).');
+  try{
+    const coreURL=await blobURL('ffmpeg-core.js','text/javascript');
+    const wasmURL=await blobURL('ffmpeg-core.wasm','application/wasm');
+    const threadURL=await blobURL('ffmpeg-core.worker.js','text/javascript');
+    const w=new Worker(URL.createObjectURL(new Blob(['('+workerMain+')()'],{type:'text/javascript'})));
+    const video=await file.arrayBuffer();
+    say('Converting. This can take several minutes. Keep this tab open.');
+    const out=await new Promise((ok,no)=>{
+      w.onmessage=({data})=>data.log?say('Converting: '+data.log.match(/time=(\S+)/)?.[1]+' done. Keep this tab open.'):data.error?no(new Error(data.error)):ok(data.out);
+      w.onerror=e=>no(new Error(e.message));
+      w.postMessage({video,coreURL,wasmURL,threadURL,lut:makeLut($('mid').value/100)},[video]);
+    });
+    w.terminate();
+    const url=URL.createObjectURL(new Blob([out],{type:'video/mp4'}));
+    $('dl').href=$('after').src=url;$('before').src=URL.createObjectURL(file);$('out').hidden=false;
+    say('Your HDR video is ready.');
+  }catch(e){say('Couldn’t convert. '+e.message)}
+  $('go').disabled=false;
+};
+</script>
